@@ -48,7 +48,7 @@ def test_unequal_weight_with_cash() -> None:
     assert result.cash_weight == pytest.approx(0.3, abs=1e-6)
 
     # 对账：Σ contribution + cash × 0 + residual = total
-    total = sum(c.contribution for c in result.contributions)
+    total = sum(c.contribution or 0.0 for c in result.contributions if c.available)
     assert total + result.cash_weight * 0 + result.residual_return == pytest.approx(
         result.total_return, abs=1e-6
     )
@@ -71,16 +71,85 @@ def test_negative_weight_raises() -> None:
         compute_portfolio_return({"A": -0.1}, {}, "2026-10")
 
 
-def test_missing_data_fund_counts_zero() -> None:
+def test_missing_data_fund_degrades_without_renormalizing() -> None:
     weights = {"110022": 0.6, "003095": 0.4}
     index_map = {"110022": _index("110022", 1.0, 1.10)}
     result = compute_portfolio_return(weights, index_map, "2026-10")
 
+    # 不可用基金不重新归一：total = 0.6 × 10% = 6%
     assert result.total_return == pytest.approx(0.06, abs=1e-6)
     assert any("003095" in note for note in result.notes)
     # 排序后 003095 在前（无数据），110022 在后
-    assert result.contributions[0].period_return == 0.0
-    assert result.contributions[0].contribution == 0.0
+    assert result.contributions[0].period_return is None
+    assert result.contributions[0].contribution is None
+    assert result.contributions[0].available is False
+    assert result.contributions[1].available is True
+    assert result.unavailable_weight == pytest.approx(0.4, abs=1e-6)
+    assert result.residual_return == 0.0
+    assert result.weights == {"003095": 0.4, "110022": 0.6}
+    assert result.status == "ready"
+
+
+def test_all_funds_unavailable_is_empty_not_fake_success() -> None:
+    weights = {"110022": 0.6, "003095": 0.4}
+    result = compute_portfolio_return(weights, {}, "2026-10")
+
+    assert result.status == "empty"
+    assert result.total_return == 0.0
+    assert result.unavailable_weight == pytest.approx(1.0, abs=1e-6)
+    assert all(not c.available for c in result.contributions)
+    assert any("全部基金不可用" in note for note in result.notes)
+
+
+def test_common_bounds_exclude_fund_without_shared_dates() -> None:
+    """缺共同首末交易日的基金不参与计算，其余基金用共同首末。"""
+    weights = {"110022": 0.5, "003095": 0.5}
+    index_map = {
+        "110022": [
+            {"date": "2026-10-09", "total_return_index": 1.0},
+            {"date": "2026-10-15", "total_return_index": 1.1},
+            {"date": "2026-10-30", "total_return_index": 1.2},
+        ],
+        # 003095 月末才成立，共同窗口被压缩到 10-29 → 10-30
+        "003095": [
+            {"date": "2026-10-29", "total_return_index": 1.0},
+            {"date": "2026-10-30", "total_return_index": 1.5},
+        ],
+    }
+    result = compute_portfolio_return(weights, index_map, "2026-10")
+
+    by_code = {c.fund_code: c for c in result.contributions}
+    # 共同首日 = max(10-09, 10-29) = 10-29；110022 当天无净值 → 不可用
+    assert by_code["110022"].available is False
+    assert by_code["110022"].period_return is None
+    # 003095 在共同窗口 10-29 → 10-30 收益 50%，贡献 0.5 × 50% = 25%
+    assert by_code["003095"].available is True
+    assert by_code["003095"].period_return == pytest.approx(0.5, abs=1e-6)
+    assert result.total_return == pytest.approx(0.25, abs=1e-6)
+    assert result.unavailable_weight == pytest.approx(0.5, abs=1e-6)
+    assert result.status == "ready"
+
+
+def test_common_bounds_intersection_window() -> None:
+    """两只基金都有共同首末时，按共同窗口计算收益。"""
+    weights = {"110022": 0.5, "003095": 0.5}
+    index_map = {
+        "110022": [
+            {"date": "2026-10-09", "total_return_index": 1.0},
+            {"date": "2026-10-15", "total_return_index": 1.1},
+            {"date": "2026-10-30", "total_return_index": 1.2},
+        ],
+        "003095": [
+            {"date": "2026-10-09", "total_return_index": 2.0},
+            {"date": "2026-10-15", "total_return_index": 2.2},
+            {"date": "2026-10-30", "total_return_index": 2.0},
+        ],
+    }
+    result = compute_portfolio_return(weights, index_map, "2026-10")
+
+    # 共同窗口 10-09 → 10-30：110022 收益 20%，003095 收益 0%
+    assert result.total_return == pytest.approx(0.1, abs=1e-6)
+    assert all(c.available for c in result.contributions)
 
 
 def test_reconciliation_always_holds() -> None:
@@ -92,11 +161,29 @@ def test_reconciliation_always_holds() -> None:
     }
     result = compute_portfolio_return(weights, index_map, "2026-10")
 
-    total = sum(c.contribution for c in result.contributions)
+    total = sum(c.contribution or 0.0 for c in result.contributions if c.available)
     assert total + result.cash_weight * 0 + result.residual_return == pytest.approx(
         result.total_return, abs=1e-8
     )
     assert result.cash_weight == pytest.approx(0.4, abs=1e-6)
+
+
+def test_reconciliation_holds_with_five_funds_and_one_unavailable() -> None:
+    """5 只基金、1 只不可用：对账依然成立，且不可用权重单列。"""
+    weights = {"A": 0.2, "B": 0.2, "C": 0.2, "D": 0.2, "E": 0.2}
+    index_map = {
+        "A": _index("A", 1.0, 1.10),
+        "B": _index("B", 1.0, 0.95),
+        "C": _index("C", 1.0, 1.02),
+        "D": _index("D", 1.0, 1.08),
+        # E 无任何净值数据
+    }
+    result = compute_portfolio_return(weights, index_map, "2026-10")
+
+    total = sum(c.contribution or 0.0 for c in result.contributions if c.available)
+    assert total + result.residual_return == pytest.approx(result.total_return, abs=1e-8)
+    assert result.unavailable_weight == pytest.approx(0.2, abs=1e-6)
+    assert sum(1 for c in result.contributions if not c.available) == 1
 
 
 # ---------- 真实样本验收 ----------
@@ -124,5 +211,5 @@ def test_real_fixtures_portfolio() -> None:
     assert result.cash_weight == pytest.approx(0.0, abs=1e-6)
 
     # 对账：Σ contribution = total_return
-    total = sum(c.contribution for c in result.contributions)
+    total = sum(c.contribution or 0.0 for c in result.contributions if c.available)
     assert total == pytest.approx(result.total_return, abs=1e-8)

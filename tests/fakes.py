@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+from collections.abc import Iterable
 from typing import Any
 
 from data_pipeline.sources.akshare_source import SourceUnavailable
@@ -167,5 +170,35 @@ class FakeService:
 
 
 class FailingService(FakeService):
+    """按基金代码失败的服务；不传 failing_codes 时全部失败。"""
+
+    def __init__(self, failing_codes: Iterable[str] | None = None) -> None:
+        self.failing_codes = (
+            {str(code).zfill(6) for code in failing_codes} if failing_codes is not None else None
+        )
+
     def get_nav(self, code: str, month: str | None = None) -> tuple[list[dict], dict]:
-        raise SourceUnavailable("akshare 未安装")
+        if self.failing_codes is None or str(code).zfill(6) in self.failing_codes:
+            raise SourceUnavailable("akshare 未安装")
+        return super().get_nav(code, month)
+
+
+class SlowService(FakeService):
+    """每次抓取带延迟，并记录最大并发数，用于验证多基金并发抓取。"""
+
+    def __init__(self, delay: float = 0.05) -> None:
+        self.delay = delay
+        self.max_active = 0
+        self._active = 0
+        self._lock = threading.Lock()
+
+    def get_nav_adjusted(self, code: str, month: str | None = None) -> tuple[list[dict], dict]:
+        with self._lock:
+            self._active += 1
+            self.max_active = max(self.max_active, self._active)
+        try:
+            time.sleep(self.delay)
+            return super().get_nav_adjusted(code, month)
+        finally:
+            with self._lock:
+                self._active -= 1

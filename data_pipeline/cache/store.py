@@ -15,6 +15,7 @@ from typing import Any, Protocol
 
 class Cache(Protocol):
     def get(self, key: str) -> Any | None: ...
+    def get_stale(self, key: str) -> Any | None: ...
     def set(self, key: str, value: Any, ttl_seconds: int = 0) -> None: ...
     def clear(self) -> None: ...
 
@@ -44,11 +45,15 @@ class SqliteCache:
         if row is None:
             return None
         value, expires_at = row
+        # 过期不删除：保留给 get_stale 在抓取失败时降级使用
         if expires_at and expires_at < time.time():
-            self._conn.execute("DELETE FROM kv WHERE key = ?", (key,))
-            self._conn.commit()
             return None
         return json.loads(value)
+
+    def get_stale(self, key: str) -> Any | None:
+        """读取已过期但未删除的缓存值，供抓取失败时降级使用。"""
+        row = self._conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
+        return json.loads(row[0]) if row else None
 
     def set(self, key: str, value: Any, ttl_seconds: int = 0) -> None:
         expires_at = time.time() + ttl_seconds if ttl_seconds else 0.0
@@ -77,10 +82,14 @@ class MemoryCache:
         if item is None:
             return None
         value, expires_at = item
+        # 过期不删除：保留给 get_stale 在抓取失败时降级使用
         if expires_at and expires_at < time.time():
-            del self._data[key]
             return None
         return value
+
+    def get_stale(self, key: str) -> Any | None:
+        item = self._data.get(key)
+        return item[0] if item else None
 
     def set(self, key: str, value: Any, ttl_seconds: int = 0) -> None:
         self._data[key] = (value, time.time() + ttl_seconds if ttl_seconds else 0.0)

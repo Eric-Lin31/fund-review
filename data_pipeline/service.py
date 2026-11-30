@@ -9,6 +9,8 @@ from __future__ import annotations
 import csv
 import io
 import json
+import threading
+import time
 from calendar import monthrange
 from datetime import date
 from math import isfinite
@@ -106,6 +108,17 @@ class DataService:
             "基金持仓", [("akshare.eastmoney", akshare_source.fetch_fund_holdings)]
         )
         self._fund_store = fund_store
+        self._key_locks: dict[str, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
+
+    def _lock_for(self, key: str) -> threading.Lock:
+        """同一缓存键只发起一次抓取，其余请求等待结果。"""
+        with self._locks_guard:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._key_locks[key] = lock
+            return lock
 
     @property
     def fund_store(self) -> FundDataStore:
@@ -162,29 +175,51 @@ class DataService:
 
     # ---------- 净值 ----------
 
+    def _fetch_nav_with_retry(self, code: str):
+        """净值抓取失败时短退避重试一次；两次都失败才向上抛。"""
+        try:
+            return self.nav_chain.fetch(code)
+        except SourceUnavailable:
+            time.sleep(0.2)
+            return self.nav_chain.fetch(code)
+
     def get_nav(
         self, code: str, month: str | None = None
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        """返回该基金全部净值（或指定月份的子集）与数据来源信息。"""
-        key = f"nav:all:{code}"
-        series = self.cache.get(key)
-        cached = series is not None
-        source = "cache"
-        attempts: list[str] = []
+        """返回该基金全部净值（或指定月份的子集）与数据来源信息。
 
-        if series is None:
-            try:
-                outcome = self.nav_chain.fetch(code)
-                series = outcome.data
-                source = outcome.source
-                attempts = outcome.attempts
-                self.cache.set(key, series, ttl_seconds=NAV_TTL_SECONDS)
-            except SourceUnavailable as exc:
-                attempts = [str(exc)]
-                series = self.fund_store.nav_series(code)
-                if not series:
-                    raise
-                source = "local_import"
+        并发与降级规则（契约 4.5）：
+        - 同一缓存键 single-flight：并发请求只发起一次抓取，其余等待结果；
+        - 抓取失败重试一次并短退避；
+        - 缓存过期且抓取失败时允许返回过期缓存，标注 stale 与 as_of。
+        """
+        key = f"nav:all:{code}"
+        with self._lock_for(key):
+            series = self.cache.get(key)
+            cached = series is not None
+            source = "cache"
+            attempts: list[str] = []
+            stale = False
+
+            if series is None:
+                try:
+                    outcome = self._fetch_nav_with_retry(code)
+                    series = outcome.data
+                    source = outcome.source
+                    attempts = outcome.attempts
+                    self.cache.set(key, series, ttl_seconds=NAV_TTL_SECONDS)
+                except SourceUnavailable as exc:
+                    attempts = [str(exc)]
+                    stale_series = self.cache.get_stale(key)
+                    if stale_series:
+                        series = stale_series
+                        source = "stale_cache"
+                        stale = True
+                    else:
+                        series = self.fund_store.nav_series(code)
+                        if not series:
+                            raise
+                        source = "local_import"
 
         filtered = series
         if month:
@@ -193,12 +228,15 @@ class DataService:
         meta = {
             "source": source,
             "cached": cached,
+            "stale": stale,
             "total_points": len(series),
             "month_points": len(filtered) if month else len(series),
             "attempts": attempts,
         }
         if source == "local_import":
             meta.update(fallback=True, as_of=series[-1]["date"])
+        if stale:
+            meta.update(fallback=True, as_of=series[-1]["date"] if series else "")
         return filtered, meta
 
     def _fetch_dividends(self, code: str) -> list[dict[str, Any]]:

@@ -74,6 +74,31 @@ def compute_weight_drift(
     return drifted
 
 
+def _common_bounds(
+    index_map: Mapping[str, Sequence[Mapping[str, Any]]],
+) -> tuple[str | None, str | None, set[str]]:
+    """求所有基金共同拥有的首末交易日及可用基金代码。
+
+    共同首日 = 各基金首日的最大值；共同末日 = 各基金末日的最小值。
+    只有同时拥有这两个日期的基金才参与组合收益计算。
+    """
+    date_sets: dict[str, set[str]] = {}
+    for code, rows in index_map.items():
+        dates = {str(p["date"]) for p in rows if p.get("date")}
+        if len(dates) >= 2:
+            date_sets[code] = dates
+    if not date_sets:
+        return None, None, set()
+
+    start = max(min(dates) for dates in date_sets.values())
+    end = min(max(dates) for dates in date_sets.values())
+    if start > end:
+        return None, None, set()
+
+    available = {code for code, dates in date_sets.items() if start in dates and end in dates}
+    return start, end, available
+
+
 def compute_portfolio_return(
     weights: Mapping[str, float],
     index_map: Mapping[str, Sequence[Mapping[str, Any]]],
@@ -83,15 +108,17 @@ def compute_portfolio_return(
 
     weights: {基金代码: 期初权重}，权重和 ≤ 1，差额为现金。
     index_map: {基金代码: [{date, total_return_index}]}，当月复权序列。
+    所有可用基金使用共同首末交易日计算收益；缺少共同首末的基金按不可用处理。
     月内持仓变动请用 compute_segmented_portfolio_return。
     """
     if not weights:
         return PortfolioReturn(
             month=month,
+            status="empty",
+            weights={},
             total_return=0.0,
             contributions=(),
             cash_weight=1.0,
-            residual_return=0.0,
             notes=("组合为空",),
         )
 
@@ -102,17 +129,29 @@ def compute_portfolio_return(
         raise ValueError("权重不能为负")
 
     cash_weight = 1.0 - total_weight
+    start, end, available = _common_bounds(index_map)
     contributions: list[PortfolioContribution] = []
     notes: list[str] = []
     total_return = 0.0
+    unavailable_weight = 0.0
 
     for code, weight in sorted(weights.items()):
-        rows = index_map.get(code, [])
-        if len(rows) < 2:
-            notes.append(f"{code} 当月复权序列不足两点，收益记 0")
-            period_return = 0.0
-        else:
-            period_return = rows[-1]["total_return_index"] / rows[0]["total_return_index"] - 1.0
+        if code not in available or start is None or end is None:
+            notes.append(f"{code} 缺少共同首末交易日，收益不可用")
+            unavailable_weight += weight
+            contributions.append(
+                PortfolioContribution(
+                    fund_code=code,
+                    weight=round(weight, 8),
+                    period_return=None,
+                    contribution=None,
+                    available=False,
+                )
+            )
+            continue
+
+        by_date = {str(p["date"]): p["total_return_index"] for p in index_map.get(code, [])}
+        period_return = by_date[end] / by_date[start] - 1.0
         contribution = weight * period_return
         contributions.append(
             PortfolioContribution(
@@ -120,15 +159,24 @@ def compute_portfolio_return(
                 weight=round(weight, 8),
                 period_return=round(period_return, 8),
                 contribution=round(contribution, 8),
+                available=True,
             )
         )
         total_return += contribution
 
+    status = "ready" if available else "empty"
+    if status == "empty":
+        total_return = 0.0
+        notes.append("全部基金不可用，组合收益按空组合处理")
+
     return PortfolioReturn(
         month=month,
+        status=status,
+        weights={code: round(weight, 8) for code, weight in sorted(weights.items())},
         total_return=round(total_return, 8),
         contributions=tuple(contributions),
         cash_weight=round(cash_weight, 8),
+        unavailable_weight=round(unavailable_weight, 8),
         residual_return=0.0,
         notes=tuple(notes),
     )
