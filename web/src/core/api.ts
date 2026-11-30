@@ -139,6 +139,8 @@ async function requestText(path: string, init?: RequestInit): Promise<string> {
 export const api = {
   health: () => request<HealthResponse>("/api/health"),
   plugins: () => request<{ items: PluginMeta[] }>("/api/plugins"),
+  fund: (code: string, signal?: AbortSignal) =>
+    request<FundInfo>(`/api/funds/${encodeURIComponent(code)}`, { signal }),
   review: (payload: { fund_code: string; month: string }) =>
     request<ReviewResponse>("/api/review", {
       method: "POST",
