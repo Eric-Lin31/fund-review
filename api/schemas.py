@@ -53,17 +53,18 @@ class PortfolioRequest(BaseModel):
             total = sum(self.weights.values())
             if total > 1 + 1e-6:
                 raise ValueError(f"组合权重和 {total:.4f} 超过 1")
-            return dict(self.weights), 1.0 - total
+            return dict(self.weights), max(0.0, 1.0 - total)
 
         if self.cash < 0:
             raise ValueError("现金不能为负")
         amounts = self.amounts or {}
+        # 先校验全部原始条目，避免 0 金额掩盖非法基金代码或超长组合。
+        self._validate_codes(amounts)
         if any(amount < 0 for amount in amounts.values()):
             raise ValueError("投入金额不能为负")
         cleaned = {str(code): amount for code, amount in amounts.items() if amount > 0}
         if not cleaned:
             raise ValueError("金额组合不能为空")
-        self._validate_codes(cleaned)
         total = sum(cleaned.values()) + self.cash
         if total <= 0:
             raise ValueError("投入总额必须大于 0")

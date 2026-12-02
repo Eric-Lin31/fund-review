@@ -128,7 +128,7 @@ def compute_portfolio_return(
     if any(w < 0 for w in weights.values()):
         raise ValueError("权重不能为负")
 
-    cash_weight = 1.0 - total_weight
+    cash_weight = max(0.0, 1.0 - total_weight)
     start, end, available = _common_bounds(index_map)
     contributions: list[PortfolioContribution] = []
     notes: list[str] = []
@@ -152,13 +152,14 @@ def compute_portfolio_return(
 
         by_date = {str(p["date"]): p["total_return_index"] for p in index_map.get(code, [])}
         period_return = by_date[end] / by_date[start] - 1.0
-        contribution = weight * period_return
+        # 分项与合计使用同一份舍入结果，保证对账严格成立。
+        contribution = round(weight * period_return, 8)
         contributions.append(
             PortfolioContribution(
                 fund_code=code,
                 weight=round(weight, 8),
                 period_return=round(period_return, 8),
-                contribution=round(contribution, 8),
+                contribution=contribution,
                 available=True,
             )
         )

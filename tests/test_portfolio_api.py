@@ -49,6 +49,8 @@ def test_portfolio_review_ok(client: TestClient) -> None:
     assert body["cash_weight"] == pytest.approx(0.0, abs=1e-6)
     assert body["errors"] == []
     assert body["meta"]["110022"]["dividend_source"] == "fake"
+    assert body["meta"]["110022"]["name"] == "测试基金"
+    assert body["meta"]["110022"]["type"] == "混合型"
 
 
 def test_portfolio_empty_rejected(client: TestClient) -> None:
@@ -158,6 +160,39 @@ def test_portfolio_unknown_include_rejected(client: TestClient) -> None:
     assert response.status_code == 400
 
 
+def test_portfolio_unimplemented_include_has_explicit_notes(client: TestClient) -> None:
+    response = client.post(
+        "/api/portfolio/review",
+        json={
+            "month": "2026-10",
+            "weights": {"110022": 0.5},
+            "include": ["curve", "exposure"],
+        },
+    )
+    assert response.status_code == 200
+    notes = response.json()["notes"]
+    assert any("curve 尚未实现（#35）" in note for note in notes)
+    assert any("exposure 尚未实现（#36）" in note for note in notes)
+
+
+def test_portfolio_zero_amount_does_not_hide_illegal_code(client: TestClient) -> None:
+    response = client.post(
+        "/api/portfolio/review",
+        json={"month": "2026-10", "amounts": {"ABC123": 0, "110022": 100}},
+    )
+    assert response.status_code == 400
+    assert "非法基金代码：ABC123" in response.text
+
+
+def test_portfolio_weight_tolerance_never_produces_negative_cash(client: TestClient) -> None:
+    response = client.post(
+        "/api/portfolio/review",
+        json={"month": "2026-10", "weights": {"110022": 1.0000005}},
+    )
+    assert response.status_code == 200
+    assert response.json()["cash_weight"] == 0.0
+
+
 # ---------- #34 验收：不可用基金降级 ----------
 
 
@@ -201,12 +236,12 @@ def test_portfolio_all_funds_unavailable_returns_empty(make_client) -> None:
     assert len(body["errors"]) == 2
 
 
-# ---------- #34 验收：并发抓取与进度反馈 ----------
+# ---------- #34 复审：串行抓取与进度反馈 ----------
 
 
-def test_portfolio_fetches_concurrently_with_progress(make_client) -> None:
-    """多只慢速基金并发抓取：耗时应明显小于串行，meta 里有抓取进度。"""
-    service = SlowService(delay=0.2)
+def test_portfolio_fetches_serially_with_progress(make_client) -> None:
+    """多基金必须串行，避免 akshare/py_mini_racer 并发初始化使进程崩溃。"""
+    service = SlowService(delay=0.05)
     client = make_client(service)
     codes = ["110022", "003095", "519674", "000001"]
     weights = {code: 0.25 for code in codes}
@@ -221,12 +256,10 @@ def test_portfolio_fetches_concurrently_with_progress(make_client) -> None:
     assert response.status_code == 200
     body = response.json()
     fetch = body["meta"]["fetch"]
-    assert fetch["requested"] == 4
-    assert fetch["completed"] == 4
-    assert fetch["failed"] == 0
-    # 串行需要 ≥ 0.8s；并发（4 workers）应明显更快
-    assert service.max_active >= 2, "多基金应并发抓取"
-    assert elapsed < 0.6
+    assert fetch == {"requested": 4, "completed": 4, "failed": 0, "mode": "serial"}
+    assert service.max_active == 1, "akshare 抓取不得并发"
+    assert elapsed >= 0.2, "4 只基金应依次抓取，而不是并行完成"
+    assert any("串行抓取完成 4/4" in note for note in body["notes"])
 
 
 # ---------- 兼容：旧请求字段语义不变 ----------

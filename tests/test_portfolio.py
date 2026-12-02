@@ -71,6 +71,11 @@ def test_negative_weight_raises() -> None:
         compute_portfolio_return({"A": -0.1}, {}, "2026-10")
 
 
+def test_weight_tolerance_does_not_create_negative_cash() -> None:
+    result = compute_portfolio_return({"A": 1.0000005}, {"A": _index("A", 1.0, 1.1)}, "2026-10")
+    assert result.cash_weight == 0.0
+
+
 def test_missing_data_fund_degrades_without_renormalizing() -> None:
     weights = {"110022": 0.6, "003095": 0.4}
     index_map = {"110022": _index("110022", 1.0, 1.10)}
@@ -181,7 +186,7 @@ def test_reconciliation_holds_with_five_funds_and_one_unavailable() -> None:
     result = compute_portfolio_return(weights, index_map, "2026-10")
 
     total = sum(c.contribution or 0.0 for c in result.contributions if c.available)
-    assert total + result.residual_return == pytest.approx(result.total_return, abs=1e-8)
+    assert round(total + result.residual_return, 8) == result.total_return
     assert result.unavailable_weight == pytest.approx(0.2, abs=1e-6)
     assert sum(1 for c in result.contributions if not c.available) == 1
 

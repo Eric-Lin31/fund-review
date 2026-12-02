@@ -184,7 +184,7 @@ class FailingService(FakeService):
 
 
 class SlowService(FakeService):
-    """每次抓取带延迟，并记录最大并发数，用于验证多基金并发抓取。"""
+    """每次抓取带延迟，并记录最大并发数，用于验证多基金串行抓取。"""
 
     def __init__(self, delay: float = 0.05) -> None:
         self.delay = delay
